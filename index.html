@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Athens</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="styles.css?v=16" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="sheet collapsed" id="sheet">
+        <button type="button" class="sheet-toggle" id="sheet-toggle" aria-expanded="false" aria-controls="sheet-body" aria-label="Show the bus details">
+          <span class="toggle-main">
+            <span class="kicker"><span id="lamp" class="lamp" aria-hidden="true"></span> Live</span>
+            <strong class="sheet-title">Athens</strong>
+            <span id="status" class="status" aria-live="polite">Locating the bus…</span>
+          </span>
+          <span class="toggle-side">
+            <time id="clock">—</time>
+            <span class="bar-speed"><span id="bar-speed">—</span> mph</span>
+          </span>
+          <svg class="chevron" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 5.5 8 10.5 13 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div id="sheet-body" class="sheet-body">
+        <div class="metrics">
+          <p class="speed"><span id="speed">—</span><span class="unit">mph</span></p>
+          <p id="heading" class="heading-line">Waiting for a fix</p>
+        </div>
+
+        <section class="nearest" aria-label="Nearest stop">
+          <p class="label">Nearest stop</p>
+          <p id="nearest-name" class="nearest-name">—</p>
+          <p id="nearest-detail" class="nearest-detail"></p>
+          <p class="coords-row">
+            <span id="coords">—</span>
+            <button type="button" id="copy">Copy</button>
+          </p>
+        </section>
+
+        <div class="route-block">
+          <h2 id="route-caption">Route</h2>
+          <div id="schedules" class="segment" role="tablist" aria-label="Route"></div>
+          <ol id="stops" class="stops"></ol>
+        </div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <div id="map" role="region" aria-label="Street map of the Athens bus"></div>
+        <div class="controls">
+          <button type="button" id="fit" class="pill">Route</button>
+          <button type="button" id="follow" class="pill follow" aria-pressed="false">Follow</button>
+        </div>
+      </div>
+
+      <p id="toast" class="toast" hidden></p>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script src="app.js?v=15"></script>
+  </body>
+</html>
