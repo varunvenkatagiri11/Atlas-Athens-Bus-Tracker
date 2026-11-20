@@ -11,8 +11,7 @@ const SCHEDULES = [
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
 const ON_ROAD_METERS = 80;
-const TRUST_SECONDS = 16;
-const MAX_LEAD_METERS = 170;
+const MAX_PROJECT_SECONDS = 70;
 
 const state = {
   fixes: [],
@@ -310,37 +309,40 @@ function estimateNow() {
   const ride = leadMeters(reportedMph, traveled?.impliedMph, ageSeconds);
   const course = traveled?.bearing ?? reliableHeading(fix);
   const alignment = course == null || !snap ? null : angleDiff(course, snap.tangent);
-  const direction = alignment == null ? 0 : alignment <= 50 ? 1 : alignment >= 130 ? -1 : 0;
-  if (snap && snap.distance <= ON_ROAD_METERS && direction !== 0) {
-    const point = pointAtAlong(snap.along + direction * ride.meters);
-    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
-  }
-  if (snap && snap.distance <= ON_ROAD_METERS) {
-    const point = pointAtAlong(snap.along);
-    return { lat: point.lat, lng: point.lng, heading: snap.tangent, traveled: 0, mode: "route", mph: 0 };
+  const direction = alignment == null ? 0 : alignment <= 90 ? 1 : -1;
+  const progressed = progressOnRoute(snap, direction, ride.meters);
+  if (progressed) {
+    return { lat: progressed.lat, lng: progressed.lng, heading: progressed.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
   }
   const street = course == null ? null : streetAheadFrom(fix, course);
   if (street) {
     const point = pointAtAlong(ride.meters, street);
     return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
   }
+  if (course != null) {
+    const point = offsetByMeters(lat, lng, ride.meters, course);
+    return { lat: point.lat, lng: point.lng, heading: course, traveled: ride.meters, mode: "heading", mph: ride.mph };
+  }
   return { lat, lng, heading: course, traveled: 0, mode: "ping", mph: 0 };
+}
+
+function progressOnRoute(snap, direction, meters) {
+  if (!snap || !routeMetric || snap.distance > ON_ROAD_METERS || direction === 0 || meters < 8) return null;
+  const target = snap.along + direction * meters;
+  const clamped = Math.max(0, Math.min(routeMetric.total, target));
+  if (Math.abs(clamped - snap.along) < 12) return null;
+  return pointAtAlong(clamped);
 }
 
 function leadMeters(reportedMph, impliedMph, ageSeconds) {
   const cruise = cruiseMph(reportedMph, impliedMph);
-  const seconds = Math.min(Math.max(0, ageSeconds), TRUST_SECONDS);
-  const eased = seconds * (1 - seconds / (TRUST_SECONDS * 2.4));
-  return {
-    mph: cruise,
-    meters: Math.min(MAX_LEAD_METERS, cruise * 0.44704 * Math.max(0, eased)),
-  };
+  const seconds = Math.min(Math.max(0, ageSeconds), MAX_PROJECT_SECONDS);
+  return { mph: cruise, meters: cruise * 0.44704 * seconds };
 }
 
 function cruiseMph(reportedMph, impliedMph) {
-  if (!Number.isFinite(impliedMph)) return reportedMph * 0.72;
-  if (impliedMph >= reportedMph) return reportedMph;
-  return impliedMph + (reportedMph - impliedMph) * 0.2;
+  if (!Number.isFinite(impliedMph)) return reportedMph * 0.85;
+  return Math.min(reportedMph, Math.max(impliedMph, reportedMph * 0.45));
 }
 
 function rideStatus(fix, kind, nearest) {
@@ -361,11 +363,12 @@ function presentEstimate(target) {
   shown.at = now;
   let along = alongOf(target);
   if (along != null && shown.along == null) shown.along = along;
-  const rate = (target.mph || 0) < 3 ? 34 : Math.max(14, (target.mph || 12) * 0.6);
+  const rate = Math.max(24, ((target.mph || 0) < 3 ? 36 : target.mph * 0.44704 * 1.6));
   if (along != null && shown.along != null) {
     const delta = along - shown.along;
-    const step = Math.min(Math.abs(delta), rate * dt);
-    shown.along += Math.abs(delta) <= step + 0.4 ? delta : Math.sign(delta) * step;
+    const gap = Math.abs(delta);
+    const step = gap < 40 ? gap : Math.min(gap, rate * dt);
+    shown.along += Math.sign(delta) * step;
     const point = pointAtAlong(shown.along);
     shown.lat = point.lat;
     shown.lng = point.lng;
@@ -373,9 +376,9 @@ function presentEstimate(target) {
     return { ...target, lat: shown.lat, lng: shown.lng, heading: shown.heading };
   }
   const gap = metersBetween([shown.lat, shown.lng], [target.lat, target.lng]);
-  if (gap > 500) {
+  if (gap < 40 || gap > 500) {
     shown = { lat: target.lat, lng: target.lng, heading: target.heading, at: now, along };
-    return target;
+    return { ...target, lat: shown.lat, lng: shown.lng, heading: shown.heading };
   }
   const step = Math.min(gap, rate * dt);
   const t = gap < 0.5 ? 1 : step / gap;
@@ -622,8 +625,10 @@ async function drivingPath(points, straight) {
 
 function streetAheadFrom(fix, course) {
   const key = `${fix.recorded_at}:${Math.round(course / 5) * 5}`;
-  if (streetAhead?.key === key && streetAhead.metric) return streetAhead.metric;
-  if (streetAhead?.pending === key) return null;
+  if (streetAhead?.key === key) {
+    if (streetAhead.metric) return streetAhead.metric;
+    if (streetAhead.pending === key || streetAhead.failed) return null;
+  }
   const lat = Number(fix.latitude);
   const lng = Number(fix.longitude);
   const dest = offsetByMeters(lat, lng, 650, course);
@@ -635,8 +640,10 @@ function streetAheadFrom(fix, course) {
     .then((data) => {
       if (streetAhead?.pending !== key) return;
       const route = data?.routes?.[0];
-      if (!route || route.distance > 1600) {
-        streetAhead = { key, pending: null, metric: null };
+      const origin = route?.geometry?.coordinates?.[0];
+      const originGap = origin ? metersBetween([lat, lng], [origin[1], origin[0]]) : Infinity;
+      if (!route || route.distance > 2800 || originGap > 70) {
+        streetAhead = { key, pending: null, metric: null, failed: true };
         return;
       }
       streetAhead = {
@@ -646,7 +653,7 @@ function streetAheadFrom(fix, course) {
       };
     })
     .catch(() => {
-      if (streetAhead?.pending === key) streetAhead = { key, pending: null, metric: null };
+      if (streetAhead?.pending === key) streetAhead = { key, pending: null, metric: null, failed: true };
     });
   return null;
 }
