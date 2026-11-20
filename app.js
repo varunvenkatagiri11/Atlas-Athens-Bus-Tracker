@@ -10,8 +10,9 @@ const SCHEDULES = [
 
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
-const MAX_PROJECT_SECONDS = 75;
 const ON_ROAD_METERS = 80;
+const TRUST_SECONDS = 16;
+const MAX_LEAD_METERS = 170;
 
 const state = {
   fixes: [],
@@ -61,6 +62,7 @@ let iconKey = "";
 let followedAt = null;
 let roadToken = 0;
 let streetAhead = null;
+let shown = null;
 const roadCache = new Map();
 
 renderScheduleButtons();
@@ -102,21 +104,32 @@ const map = L.map("map", {
 }).setView([33.951, -83.36], 14);
 
 L.tileLayer(
-  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-  { maxZoom: 19, attribution: "Tiles &copy; Esri" }
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  {
+    maxZoom: 19,
+    attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics",
+  }
+).addTo(map);
+L.tileLayer(
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
+  { maxZoom: 19, opacity: 0.72, attribution: "" }
+).addTo(map);
+L.tileLayer(
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+  { maxZoom: 19, attribution: "" }
 ).addTo(map);
 L.control.zoom({ position: "bottomright" }).addTo(map);
 
 casing = L.polyline([], {
   color: "#ffffff",
-  weight: 8,
-  opacity: 1,
+  weight: 9,
+  opacity: 0.92,
   lineCap: "round",
   lineJoin: "round",
 }).addTo(map);
 routeLine = L.polyline([], {
-  color: "#007aff",
-  weight: 4,
+  color: "#0a84ff",
+  weight: 5,
   opacity: 1,
   lineCap: "round",
   lineJoin: "round",
@@ -256,16 +269,11 @@ function paintEstimate() {
   if (estimate) {
     const fix = currentFix();
     const kind = statusOf(fix);
-    placeMarker(estimate, kind);
-    els.coords.textContent = `${estimate.lat.toFixed(6)}, ${estimate.lng.toFixed(6)}`;
-    const label = kind === "moving" ? "Moving" : kind === "stale" ? "Signal is old" : "Stopped";
-    if (estimate.traveled >= 8 && kind === "moving") {
-      const place = estimate.mode === "route" ? "ahead on the road" : `past the ${formatClock(fix.recorded_at)} ping`;
-      els.status.textContent = `${label} · about ${formatDistance(estimate.traveled / 1609.344)} ${place}`;
-    } else if (state.online) {
-      els.status.textContent = `${label} · Updated ${ago(fix.recorded_at)}`;
-    }
-    const nearest = nearestStop({ latitude: estimate.lat, longitude: estimate.lng });
+    const shownFix = presentEstimate(estimate);
+    placeMarker(shownFix, kind);
+    els.coords.textContent = `${shownFix.lat.toFixed(6)}, ${shownFix.lng.toFixed(6)}`;
+    const nearest = nearestStop({ latitude: shownFix.lat, longitude: shownFix.lng });
+    if (state.online) els.status.textContent = rideStatus(fix, kind, nearest);
     if (nearest) {
       els.nearestName.textContent = `${stopTitle(nearest.stop)} · ${formatDistance(nearest.miles)}`;
       els.nearestDetail.textContent = placeLine(nearest.stop);
@@ -274,7 +282,7 @@ function paintEstimate() {
     if (state.follow) {
       const moved = !followedAt || distanceMiles(followedAt[0], followedAt[1], estimate.lat, estimate.lng) > 0.02;
       if (moved) {
-        followedAt = [estimate.lat, estimate.lng];
+        followedAt = [shownFix.lat, shownFix.lng];
         focusBus(followedAt);
       }
     }
@@ -299,21 +307,89 @@ function estimateNow() {
     }
     return { lat, lng, heading: traveled?.bearing ?? null, traveled: 0, mode: "ping" };
   }
-  const dt = Math.min(ageSeconds, MAX_PROJECT_SECONDS);
-  const mph = chosenSpeed(reportedMph, traveled?.impliedMph);
-  const meters = mph * 0.44704 * dt;
+  const ride = leadMeters(reportedMph, traveled?.impliedMph, ageSeconds);
   const course = traveled?.bearing ?? reliableHeading(fix);
+  const alignment = course == null || !snap ? null : angleDiff(course, snap.tangent);
+  const direction = alignment == null ? 0 : alignment <= 50 ? 1 : alignment >= 130 ? -1 : 0;
+  if (snap && snap.distance <= ON_ROAD_METERS && direction !== 0) {
+    const point = pointAtAlong(snap.along + direction * ride.meters);
+    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
+  }
   if (snap && snap.distance <= ON_ROAD_METERS) {
-    const forward = course == null || angleDiff(course, snap.tangent) <= 100;
-    const point = pointAtAlong(snap.along + (forward ? meters : -meters));
-    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: meters, mode: "route" };
+    const point = pointAtAlong(snap.along);
+    return { lat: point.lat, lng: point.lng, heading: snap.tangent, traveled: 0, mode: "route", mph: 0 };
   }
   const street = course == null ? null : streetAheadFrom(fix, course);
   if (street) {
-    const point = pointAtAlong(meters, street);
-    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: meters, mode: "route" };
+    const point = pointAtAlong(ride.meters, street);
+    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
   }
-  return { lat, lng, heading: course, traveled: 0, mode: "ping" };
+  return { lat, lng, heading: course, traveled: 0, mode: "ping", mph: 0 };
+}
+
+function leadMeters(reportedMph, impliedMph, ageSeconds) {
+  const cruise = cruiseMph(reportedMph, impliedMph);
+  const seconds = Math.min(Math.max(0, ageSeconds), TRUST_SECONDS);
+  const eased = seconds * (1 - seconds / (TRUST_SECONDS * 2.4));
+  return {
+    mph: cruise,
+    meters: Math.min(MAX_LEAD_METERS, cruise * 0.44704 * Math.max(0, eased)),
+  };
+}
+
+function cruiseMph(reportedMph, impliedMph) {
+  if (!Number.isFinite(impliedMph)) return reportedMph * 0.72;
+  if (impliedMph >= reportedMph) return reportedMph;
+  return impliedMph + (reportedMph - impliedMph) * 0.2;
+}
+
+function rideStatus(fix, kind, nearest) {
+  if (kind === "stale") return `Last seen ${ago(fix.recorded_at)}`;
+  if (kind !== "moving") return "Stopped";
+  if (nearest && nearest.miles <= 0.08) return `At ${stopTitle(nearest.stop)}`;
+  if (nearest && nearest.miles < 0.7) return `${formatDistance(nearest.miles)} from ${stopTitle(nearest.stop)}`;
+  return "On the route";
+}
+
+function presentEstimate(target) {
+  const now = performance.now();
+  if (!shown) {
+    shown = { lat: target.lat, lng: target.lng, heading: target.heading, at: now, along: alongOf(target) };
+    return target;
+  }
+  const dt = Math.min(0.05, (now - shown.at) / 1000);
+  shown.at = now;
+  let along = alongOf(target);
+  if (along != null && shown.along == null) shown.along = along;
+  const rate = (target.mph || 0) < 3 ? 34 : Math.max(14, (target.mph || 12) * 0.6);
+  if (along != null && shown.along != null) {
+    const delta = along - shown.along;
+    const step = Math.min(Math.abs(delta), rate * dt);
+    shown.along += Math.abs(delta) <= step + 0.4 ? delta : Math.sign(delta) * step;
+    const point = pointAtAlong(shown.along);
+    shown.lat = point.lat;
+    shown.lng = point.lng;
+    shown.heading = point.bearing ?? target.heading;
+    return { ...target, lat: shown.lat, lng: shown.lng, heading: shown.heading };
+  }
+  const gap = metersBetween([shown.lat, shown.lng], [target.lat, target.lng]);
+  if (gap > 500) {
+    shown = { lat: target.lat, lng: target.lng, heading: target.heading, at: now, along };
+    return target;
+  }
+  const step = Math.min(gap, rate * dt);
+  const t = gap < 0.5 ? 1 : step / gap;
+  shown.lat += (target.lat - shown.lat) * t;
+  shown.lng += (target.lng - shown.lng) * t;
+  shown.heading = target.heading;
+  shown.along = along;
+  return { ...target, lat: shown.lat, lng: shown.lng, heading: shown.heading };
+}
+
+function alongOf(target) {
+  const snap = snapToRoute(target.lat, target.lng);
+  if (!snap || snap.distance > 25) return null;
+  return snap.along;
 }
 
 function courseFromPings(fix) {
@@ -329,13 +405,6 @@ function courseFromPings(fix) {
     bearing: bearingDegrees(from, to),
     impliedMph: meters / 1609.344 / (seconds / 3600),
   };
-}
-
-function chosenSpeed(reportedMph, impliedMph) {
-  if (!Number.isFinite(impliedMph)) return reportedMph;
-  if (reportedMph < 3) return Math.max(0, impliedMph);
-  if (impliedMph > reportedMph * 1.35 || impliedMph < reportedMph * 0.5) return reportedMph;
-  return (reportedMph + impliedMph) / 2;
 }
 
 function reliableHeading(fix) {
@@ -354,9 +423,8 @@ function renderFix() {
   }
 
   const kind = statusOf(fix);
-  const age = ago(fix.recorded_at);
   const label = kind === "moving" ? "Moving" : kind === "stale" ? "Signal is old" : "Stopped";
-  els.status.textContent = `${label} · Updated ${age}`;
+  els.status.textContent = rideStatus(fix, kind, nearestStop(fix));
   els.lamp.className = `lamp ${kind === "idle" ? "live" : kind}`;
   els.speed.textContent = formatSpeed(fix.speed_mph);
   els.barSpeed.textContent = formatSpeed(fix.speed_mph);
@@ -477,6 +545,7 @@ function setRouteLine(line) {
   casing.setLatLngs(line);
   routeLine.setLatLngs(line);
   routeMetric = buildRouteMetric(line);
+  shown = null;
 }
 
 function alignRouteToBus() {
