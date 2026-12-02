@@ -386,13 +386,6 @@ h2 {
   font-weight: 650;
 }
 
-.stops li.waypoint .stop-index {
-  background: transparent;
-  color: var(--tertiary);
-  box-shadow: inset 0 0 0 1.5px var(--hairline);
-  font-size: 10px;
-}
-
 .stop-copy { display: flex; flex-direction: column; min-width: 0; }
 
 .stop-name {
@@ -544,13 +537,6 @@ button:focus-visible {
 }
 
 .stop-pin.on { background: #007aff; color: white; }
-
-.stop-pin.via {
-  width: 12px;
-  height: 12px;
-  font-size: 0;
-  border-width: 2px;
-}
 
 .puck-name {
   position: absolute;

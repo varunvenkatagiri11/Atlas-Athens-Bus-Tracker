@@ -471,20 +471,18 @@ function renderScheduleButtons() {
 function renderStops() {
   const stops = activeStops();
   els.routeCaption.textContent = routeCaption(stops);
-  let passenger = 0;
   els.stops.innerHTML = stops
-    .map((stop) => {
-      const index = stop.is_waypoint ? "•" : String(++passenger).padStart(1, "0");
-      return `<li data-id="${esc(stopKey(stop))}" class="${stop.is_waypoint ? "waypoint" : ""}">
+    .map(
+      (stop, index) => `<li data-id="${esc(stopKey(stop))}">
         <button type="button">
-          <span class="stop-index">${esc(index)}</span>
+          <span class="stop-index">${index + 1}</span>
           <span class="stop-copy">
             <span class="stop-name">${esc(stopTitle(stop))}</span>
             <span class="stop-address">${esc(placeLine(stop))}</span>
           </span>
         </button>
-      </li>`;
-    })
+      </li>`
+    )
     .join("");
 
   els.stops.querySelectorAll("li").forEach((item, index) => {
@@ -508,14 +506,13 @@ function drawRoute() {
 
   stopMarkers.forEach((marker) => marker.remove());
   const nearest = currentFix() ? nearestStop(currentFix()) : null;
-  let passenger = 0;
   stopMarkers = activeStops()
-    .filter((stop) => Number.isFinite(Number(stop.latitude)) && Number.isFinite(Number(stop.longitude)))
-    .map((stop) => {
-      const index = stop.is_waypoint ? "" : String(++passenger);
+    .map((stop, index) => ({ stop, label: String(index + 1) }))
+    .filter(({ stop }) => Number.isFinite(Number(stop.latitude)) && Number.isFinite(Number(stop.longitude)))
+    .map(({ stop, label }) => {
       const active = nearest && stopKey(nearest.stop) === stopKey(stop);
       return L.marker([Number(stop.latitude), Number(stop.longitude)], {
-        icon: stopIcon(index, active, stop.is_waypoint),
+        icon: stopIcon(label, active),
         title: stopTitle(stop),
         keyboard: true,
         zIndexOffset: active ? 400 : 300,
@@ -852,13 +849,12 @@ function busIcon(kind, heading) {
   });
 }
 
-function stopIcon(label, active, waypoint) {
-  const size = waypoint ? 12 : 26;
+function stopIcon(label, active) {
   return L.divIcon({
     className: "stop-icon",
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
-    html: `<div class="stop-pin${active ? " on" : ""}${waypoint ? " via" : ""}">${esc(label)}</div>`,
+    iconSize: [26, 26],
+    iconAnchor: [13, 13],
+    html: `<div class="stop-pin${active ? " on" : ""}">${esc(label)}</div>`,
   });
 }
 
@@ -870,9 +866,10 @@ function pointOf(fix) {
   return { lat: Number(fix.latitude), lng: Number(fix.longitude) };
 }
 
+// Passenger stops only. Waypoints stay in state.stops but are never shown or used for "nearest".
 function activeStops() {
   return state.stops
-    .filter((stop) => stop.schedule_key === state.scheduleKey)
+    .filter((stop) => stop.schedule_key === state.scheduleKey && !stop.is_waypoint)
     .slice()
     .sort((a, b) => a.sequence - b.sequence);
 }
@@ -897,10 +894,9 @@ function markNearest(stop) {
 }
 
 function routeCaption(stops) {
-  const passengers = stops.filter((stop) => !stop.is_waypoint);
-  if (!passengers.length) return "Route";
-  if (passengers.length === 1) return placeLine(passengers[0]) || stopTitle(passengers[0]);
-  return `${shortPlace(passengers[0])} to ${shortPlace(passengers[passengers.length - 1])}`;
+  if (!stops.length) return "Route";
+  if (stops.length === 1) return placeLine(stops[0]) || stopTitle(stops[0]);
+  return `${shortPlace(stops[0])} to ${shortPlace(stops[stops.length - 1])}`;
 }
 
 function shortPlace(stop) {
