@@ -33,6 +33,11 @@ const REGION_PAD = 0.15;
 const BUS_TIME_FACTOR = 1.3;
 const FALLBACK_MPH = 15;
 
+// While guessing between pings, the bus stops at the next stop ahead and waits
+// there for a real ping instead of driving past it. A stop closer than this
+// ahead of the last ping is the one it's pulling away from, so it's skipped.
+const HOLD_SKIP_METERS = 6;
+
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
 const ON_ROAD_METERS = 80;
@@ -342,11 +347,27 @@ function estimateNow() {
 }
 
 function progressOnRoute(snap, direction, meters) {
-  if (!snap || !routeMetric || snap.distance > ON_ROAD_METERS || direction === 0 || meters < 8) return null;
+  if (!snap || !routeMetric || snap.distance > ON_ROAD_METERS || direction === 0) return null;
   const target = snap.along + direction * meters;
   const clamped = Math.max(0, Math.min(routeMetric.total, target));
-  if (Math.abs(clamped - snap.along) < 12) return null;
+  const stop = nextStopAlong(snap.along, direction);
+  if (stop != null && (clamped - stop) * direction >= 0) {
+    return { ...pointAtAlong(stop), held: true };
+  }
+  if (meters < 8 || Math.abs(clamped - snap.along) < 12) return null;
   return pointAtAlong(clamped);
+}
+
+// The first passenger stop ahead of `along` in the direction of travel, as a
+// distance along the route. Stops drawn far off the line are ignored.
+function nextStopAlong(along, direction) {
+  let best = null;
+  for (const stop of stopsAlongRoute(true)) {
+    const ahead = (stop - along) * direction;
+    if (ahead <= HOLD_SKIP_METERS) continue;
+    if (best == null || ahead < (best - along) * direction) best = stop;
+  }
+  return best;
 }
 
 function leadMeters(reportedMph, impliedMph, ageSeconds) {
@@ -1006,11 +1027,18 @@ function placeTimelineBus(estimate, nearest) {
 }
 
 // Distance along the drawn route of each passenger stop, in timeline order.
-function stopsAlongRoute() {
-  if (stopAlongs.metric === routeMetric && stopAlongs.key === state.scheduleKey) return stopAlongs.list;
-  const list = activeStops().map((stop) => snapToRoute(Number(stop.latitude), Number(stop.longitude))?.along ?? NaN);
-  stopAlongs = { metric: routeMetric, key: state.scheduleKey, list };
-  return list;
+// onRouteOnly drops stops whose pin sits too far from the line to trust.
+function stopsAlongRoute(onRouteOnly = false) {
+  if (stopAlongs.metric !== routeMetric || stopAlongs.key !== state.scheduleKey) {
+    const snaps = activeStops().map((stop) => snapToRoute(Number(stop.latitude), Number(stop.longitude)));
+    stopAlongs = {
+      metric: routeMetric,
+      key: state.scheduleKey,
+      list: snaps.map((snap) => snap?.along ?? NaN),
+      onRoute: snaps.filter((snap) => snap && snap.distance <= ON_ROAD_METERS).map((snap) => snap.along),
+    };
+  }
+  return onRouteOnly ? stopAlongs.onRoute : stopAlongs.list;
 }
 
 function markNearest(stop) {
