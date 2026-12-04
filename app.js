@@ -8,42 +8,58 @@ const SCHEDULES = [
   { key: "atlas-nights", label: "Nights" },
 ];
 
+// Display names for the stops, keyed by the name stored in the database
+// ("Stop 1", "Stop3", ...). "*" applies to every schedule.
+const STOP_NAMES = {
+  "*": { 1: "Atlas Athens" },
+  "atlas-weekday": {
+    2: "Main Library",
+    3: "Instructional Plaza",
+    4: "Tate Center",
+    5: "Myers Quad",
+    6: "Stegeman Coliseum",
+    7: "Joe Frank",
+  },
+};
+
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
 const ON_ROAD_METERS = 80;
 const MAX_PROJECT_SECONDS = 70;
+const TRACK_METERS = 40;
+const DAY_START = 6 * 60;
+const DAY_END = 19 * 60 + 30;
 
 const state = {
   fixes: [],
   stops: [],
   paths: new Map(),
-  scheduleKey: defaultSchedule(),
-  routePinned: false,
+  scheduleKey: scheduleByTime(),
   follow: false,
   online: false,
   fitted: false,
   sheetOpen: false,
+  tracking: null,
+  trackingDismissed: false,
 };
 
 const els = {
   lamp: document.getElementById("lamp"),
   status: document.getElementById("status"),
-  speed: document.getElementById("speed"),
   heading: document.getElementById("heading"),
   clock: document.getElementById("clock"),
   nearestName: document.getElementById("nearest-name"),
   nearestDetail: document.getElementById("nearest-detail"),
-  coords: document.getElementById("coords"),
   routeCaption: document.getElementById("route-caption"),
-  schedules: document.getElementById("schedules"),
   stops: document.getElementById("stops"),
   toast: document.getElementById("toast"),
   fit: document.getElementById("fit"),
   follow: document.getElementById("follow"),
-  copy: document.getElementById("copy"),
   sheet: document.getElementById("sheet"),
   toggle: document.getElementById("sheet-toggle"),
-  barSpeed: document.getElementById("bar-speed"),
+  timeline: document.getElementById("timeline"),
+  trackingOff: document.getElementById("tracking-off"),
+  trackingOffClose: document.getElementById("tracking-off-close"),
 };
 
 let casing = null;
@@ -62,9 +78,11 @@ let followedAt = null;
 let roadToken = 0;
 let streetAhead = null;
 let shown = null;
+let nearestShown = null;
+let timelineBusAt = "";
+let stopAlongs = { metric: null, list: [] };
 const roadCache = new Map();
 
-renderScheduleButtons();
 els.fit.addEventListener("click", () => {
   state.follow = false;
   syncFollowButton();
@@ -76,7 +94,10 @@ els.follow.addEventListener("click", () => {
   const fix = currentFix();
   if (state.follow && fix) focusBus(pointOf(fix));
 });
-els.copy.addEventListener("click", copyCoords);
+els.trackingOffClose.addEventListener("click", () => {
+  state.trackingDismissed = true;
+  els.trackingOff.hidden = true;
+});
 try {
   const savedPanel = localStorage.getItem("athens-panel");
   state.sheetOpen = savedPanel ? savedPanel === "open" : window.innerWidth > 760;
@@ -184,6 +205,7 @@ async function tick() {
     setOnline(true);
     const fixes = rows.filter(validFix);
     if (fixes.length) rememberFixes(fixes);
+    else pickSchedule();
   } catch (error) {
     failures += 1;
     if (failures >= 5) setOnline(false);
@@ -201,7 +223,7 @@ function rememberFixes(fixes) {
   state.fixes = [...byTime.values()]
     .sort((a, b) => new Date(b.recorded_at) - new Date(a.recorded_at))
     .slice(0, 8);
-  const switched = alignRouteToBus();
+  const switched = pickSchedule();
   renderFix();
   if (!state.fitted && currentFix()) {
     state.fitted = true;
@@ -270,7 +292,6 @@ function paintEstimate() {
     const kind = statusOf(fix);
     const shownFix = presentEstimate(estimate);
     placeMarker(shownFix, kind);
-    els.coords.textContent = `${shownFix.lat.toFixed(6)}, ${shownFix.lng.toFixed(6)}`;
     const nearest = nearestStop({ latitude: shownFix.lat, longitude: shownFix.lng });
     if (state.online) els.status.textContent = rideStatus(fix, kind, nearest);
     if (nearest) {
@@ -278,6 +299,7 @@ function paintEstimate() {
       els.nearestDetail.textContent = placeLine(nearest.stop);
       markNearest(nearest.stop);
     }
+    placeTimelineBus(kind === "moving" ? shownFix : null, nearest);
     if (state.follow) {
       const moved = !followedAt || distanceMiles(followedAt[0], followedAt[1], estimate.lat, estimate.lng) > 0.02;
       if (moved) {
@@ -312,16 +334,16 @@ function estimateNow() {
   const direction = alignment == null ? 0 : alignment <= 90 ? 1 : -1;
   const progressed = progressOnRoute(snap, direction, ride.meters);
   if (progressed) {
-    return { lat: progressed.lat, lng: progressed.lng, heading: progressed.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
+    return { lat: progressed.lat, lng: progressed.lng, heading: progressed.bearing, traveled: ride.meters, mode: "route", mph: ride.mph, direction };
   }
   const street = course == null ? null : streetAheadFrom(fix, course);
   if (street) {
     const point = pointAtAlong(ride.meters, street);
-    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph };
+    return { lat: point.lat, lng: point.lng, heading: point.bearing, traveled: ride.meters, mode: "route", mph: ride.mph, direction };
   }
   if (course != null) {
     const point = offsetByMeters(lat, lng, ride.meters, course);
-    return { lat: point.lat, lng: point.lng, heading: course, traveled: ride.meters, mode: "heading", mph: ride.mph };
+    return { lat: point.lat, lng: point.lng, heading: course, traveled: ride.meters, mode: "heading", mph: ride.mph, direction };
   }
   return { lat, lng, heading: course, traveled: 0, mode: "ping", mph: 0 };
 }
@@ -429,12 +451,9 @@ function renderFix() {
   const label = kind === "moving" ? "Moving" : kind === "stale" ? "Signal is old" : "Stopped";
   els.status.textContent = rideStatus(fix, kind, nearestStop(fix));
   els.lamp.className = `lamp ${kind === "idle" ? "live" : kind}`;
-  els.speed.textContent = formatSpeed(fix.speed_mph);
-  els.barSpeed.textContent = formatSpeed(fix.speed_mph);
   els.heading.textContent = kind === "moving" ? `Heading ${formatHeading(fix).toLowerCase()}` : label;
   els.clock.textContent = formatClock(fix.recorded_at);
   els.clock.dateTime = fix.recorded_at;
-  els.coords.textContent = `${Number(fix.latitude).toFixed(6)}, ${Number(fix.longitude).toFixed(6)}`;
 
   const nearest = nearestStop(fix);
   if (nearest) {
@@ -448,38 +467,15 @@ function renderFix() {
   document.title = `Athens · ${label}`;
 }
 
-function renderScheduleButtons() {
-  els.schedules.innerHTML = SCHEDULES.map(
-    (schedule) =>
-      `<button type="button" role="tab" data-key="${schedule.key}" aria-selected="${
-        schedule.key === state.scheduleKey
-      }" class="${schedule.key === state.scheduleKey ? "on" : ""}">${schedule.label}</button>`
-  ).join("");
-  els.schedules.querySelectorAll("button").forEach((button) => {
-    button.addEventListener("click", () => {
-      state.scheduleKey = button.dataset.key;
-      state.routePinned = true;
-      renderScheduleButtons();
-      drawRoute();
-      renderStops();
-      if (currentFix()) renderFix();
-      fitRoute();
-    });
-  });
-}
-
 function renderStops() {
   const stops = activeStops();
   els.routeCaption.textContent = routeCaption(stops);
   els.stops.innerHTML = stops
     .map(
-      (stop, index) => `<li data-id="${esc(stopKey(stop))}">
-        <button type="button">
-          <span class="stop-index">${index + 1}</span>
-          <span class="stop-copy">
-            <span class="stop-name">${esc(stopTitle(stop))}</span>
-            <span class="stop-address">${esc(placeLine(stop))}</span>
-          </span>
+      (stop) => `<li data-id="${esc(stopKey(stop))}">
+        <button type="button" title="${esc(placeLine(stop))}">
+          <span class="stop-dot" aria-hidden="true"></span>
+          <span class="stop-name">${esc(stopTitle(stop))}</span>
         </button>
       </li>`
     )
@@ -489,6 +485,8 @@ function renderStops() {
     item.querySelector("button").addEventListener("click", () => focusStop(stops[index]));
   });
 
+  nearestShown = null;
+  timelineBusAt = "";
   const fix = currentFix();
   if (fix) markNearest(nearestStop(fix)?.stop);
 }
@@ -548,31 +546,47 @@ function setRouteLine(line) {
   shown = null;
 }
 
-function alignRouteToBus() {
-  if (state.routePinned || !currentFix() || !state.paths.size) return false;
-  const lat = Number(currentFix().latitude);
-  const lng = Number(currentFix().longitude);
-  let bestKey = null;
-  let best = Infinity;
-  let current = Infinity;
-  SCHEDULES.forEach((schedule) => {
-    const encoded = state.paths.get(schedule.key);
-    if (!encoded) return;
-    const snap = snapToMetric(buildRouteMetric(decodePolyline(encoded)), lat, lng);
-    if (!snap) return;
-    if (schedule.key === state.scheduleKey) current = snap.distance;
-    if (snap.distance < best) {
-      best = snap.distance;
-      bestKey = schedule.key;
-    }
-  });
-  if (!bestKey || bestKey === state.scheduleKey || best > 40 || current - best < 40) return false;
-  state.scheduleKey = bestKey;
-  renderScheduleButtons();
+// Live tracking decides the route when the bus is fresh and sits on one of the
+// drawn routes; otherwise the Eastern-time schedule does.
+function pickSchedule() {
+  const tracked = scheduleByBus();
+  setTracking(Boolean(tracked));
+  const key = tracked || scheduleByTime();
+  if (key === state.scheduleKey || !state.paths.has(key)) return false;
+  state.scheduleKey = key;
   drawRoute();
   renderStops();
   fitRoute();
   return true;
+}
+
+// Shows "Route tracking is off" while we fall back to the timetable. A dismissed
+// popup stays closed until tracking comes back and drops again.
+function setTracking(on) {
+  if (state.tracking === on) return;
+  state.tracking = on;
+  if (on) state.trackingDismissed = false;
+  els.trackingOff.hidden = on || state.trackingDismissed;
+}
+
+function scheduleByBus() {
+  const fix = currentFix();
+  if (!fix || statusOf(fix) === "stale" || !state.paths.size) return null;
+  const lat = Number(fix.latitude);
+  const lng = Number(fix.longitude);
+  const near = new Map();
+  SCHEDULES.forEach((schedule) => {
+    const encoded = state.paths.get(schedule.key);
+    if (!encoded) return;
+    const snap = snapToMetric(buildRouteMetric(decodePolyline(encoded)), lat, lng);
+    if (snap && snap.distance <= TRACK_METERS) near.set(schedule.key, snap.distance);
+  });
+  if (!near.size) return null;
+  // Routes share streets: stay put, then prefer the timetable, before jumping.
+  if (near.has(state.scheduleKey)) return state.scheduleKey;
+  const timed = scheduleByTime();
+  if (near.has(timed)) return timed;
+  return [...near.entries()].sort((a, b) => a[1] - b[1])[0][0];
 }
 
 function followRoads(key, line) {
@@ -798,25 +812,26 @@ function fitRoute(animate = false) {
 
 function mapChrome() {
   const narrow = window.innerWidth <= 760;
+  const bar = (els.timeline.offsetHeight || 96) + 24;
   if (!state.sheetOpen) {
     return {
       topLeft: [20, narrow ? 108 : 96],
-      bottomRight: [20, narrow ? 72 : 24],
-      shift: L.point(0, narrow ? -24 : -20),
+      bottomRight: [20, bar + (narrow ? 56 : 0)],
+      shift: L.point(0, narrow ? (bar + 56 - 108) / 2 : (bar - 96) / 2),
     };
   }
   if (narrow) {
     const sheet = Math.min(480, window.innerHeight * 0.46) + 28;
     return {
       topLeft: [16, sheet],
-      bottomRight: [16, 72],
-      shift: L.point(0, -(sheet - 72) / 2),
+      bottomRight: [16, bar + 56],
+      shift: L.point(0, -(sheet - bar - 56) / 2),
     };
   }
   return {
     topLeft: [400, 24],
-    bottomRight: [28, 28],
-    shift: L.point(-188, 0),
+    bottomRight: [28, bar],
+    shift: L.point(-188, (bar - 24) / 2),
   };
 }
 
@@ -836,7 +851,7 @@ function focusStop(stop) {
   syncFollowButton();
   placeInView([Number(stop.latitude), Number(stop.longitude)], Math.max(map.getZoom(), 16));
   const row = els.stops.querySelector(`[data-id="${cssEscape(stopKey(stop))}"]`);
-  row?.scrollIntoView({ block: "nearest" });
+  row?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
 }
 
 function busIcon(kind, heading) {
@@ -886,28 +901,79 @@ function nearestStop(fix) {
   return best;
 }
 
+// Puts a bus between two dots on the timeline while the bus is driving from one
+// stop toward the next. Hidden when it's stopped, at a stop, or off the route.
+function placeTimelineBus(estimate, nearest) {
+  let at = "";
+  if (estimate && estimate.direction && !(nearest && nearest.miles <= 0.08)) {
+    const snap = snapToRoute(estimate.lat, estimate.lng);
+    const stops = stopsAlongRoute();
+    if (snap && snap.distance <= ON_ROAD_METERS) {
+      for (let index = 0; index < stops.length - 1; index += 1) {
+        const low = Math.min(stops[index], stops[index + 1]);
+        const high = Math.max(stops[index], stops[index + 1]);
+        if (snap.along > low && snap.along < high) {
+          const forward = (stops[index + 1] > stops[index]) === (estimate.direction > 0);
+          at = `${index}:${forward ? "fwd" : "back"}`;
+          break;
+        }
+      }
+    }
+  }
+  if (at === timelineBusAt) return;
+  timelineBusAt = at;
+  els.stops.querySelector(".timeline-bus")?.remove();
+  if (!at) return;
+  const [index, way] = at.split(":");
+  const item = els.stops.children[Number(index)];
+  if (!item) return;
+  item.insertAdjacentHTML(
+    "beforeend",
+    `<span class="timeline-bus${way === "back" ? " back" : ""}" aria-label="Bus heading to ${esc(
+      stopTitle(activeStops()[Number(index) + (way === "back" ? 0 : 1)])
+    )}"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M6 3.5h12a2 2 0 0 1 2 2V16a2 2 0 0 1-2 2h-.2a1.8 1.8 0 0 1-3.6 0H9.8a1.8 1.8 0 0 1-3.6 0H6a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2Zm1.2 3.2v3.2h9.6V6.7H7.2Zm0 5v2.2h3.2v-2.2H7.2Zm6.4 0v2.2H17v-2.2h-3.4Z"/></svg></span>`
+  );
+}
+
+// Distance along the drawn route of each passenger stop, in timeline order.
+function stopsAlongRoute() {
+  if (stopAlongs.metric === routeMetric && stopAlongs.key === state.scheduleKey) return stopAlongs.list;
+  const list = activeStops().map((stop) => snapToRoute(Number(stop.latitude), Number(stop.longitude))?.along ?? NaN);
+  stopAlongs = { metric: routeMetric, key: state.scheduleKey, list };
+  return list;
+}
+
 function markNearest(stop) {
   const id = stop ? stopKey(stop) : "";
+  if (id === nearestShown) return;
+  nearestShown = id;
   els.stops.querySelectorAll("li").forEach((item) => {
-    item.classList.toggle("nearest", item.dataset.id === id);
+    const on = item.dataset.id === id;
+    item.classList.toggle("current", on);
+    if (on) {
+      const list = els.stops;
+      list.scrollTo({ left: item.offsetLeft - (list.clientWidth - item.offsetWidth) / 2, behavior: "smooth" });
+    }
   });
 }
 
 function routeCaption(stops) {
-  if (!stops.length) return "Route";
-  if (stops.length === 1) return placeLine(stops[0]) || stopTitle(stops[0]);
-  return `${shortPlace(stops[0])} to ${shortPlace(stops[stops.length - 1])}`;
+  const label = SCHEDULES.find((schedule) => schedule.key === state.scheduleKey)?.label || "Route";
+  if (!stops.length) return label;
+  if (stops.length === 1) return `${label} · ${placeLine(stops[0]) || stopTitle(stops[0])}`;
+  return `${label} · ${shortPlace(stops[0])} to ${shortPlace(stops[stops.length - 1])}`;
 }
 
 function shortPlace(stop) {
-  if (stop.name && !/^stop\s*\d+$/i.test(stop.name.trim())) return stop.name.trim();
+  const title = stopTitle(stop);
+  if (!/^stop\s*\d+$/i.test(title.trim())) return title.trim();
   return (stop.address || stop.name || "Stop").split(",")[0];
 }
 
 function placeLine(stop) {
   if (!stop.address) return "";
   const [street, city] = stop.address.split(",").map((part) => part.trim());
-  if (/^stop\s*\d+$/i.test((stop.name || "").trim())) return stop.address;
+  if (/^stop\s*\d+$/i.test(stopTitle(stop).trim())) return stop.address;
   return city ? `${street}` : stop.address;
 }
 
@@ -922,6 +988,7 @@ function setOnline(online) {
   if (state.online === online) return;
   state.online = online;
   if (!online) {
+    setTracking(false);
     els.lamp.className = "lamp down";
     els.status.textContent = "Live feed didn’t respond. Retrying…";
     toast("Live feed didn’t respond. Retrying…");
@@ -931,18 +998,6 @@ function setOnline(online) {
 function syncFollowButton() {
   els.follow.classList.toggle("on", state.follow);
   els.follow.setAttribute("aria-pressed", String(state.follow));
-}
-
-async function copyCoords() {
-  const fix = currentFix();
-  if (!fix) return;
-  const text = `${Number(fix.latitude).toFixed(6)}, ${Number(fix.longitude).toFixed(6)}`;
-  try {
-    await navigator.clipboard.writeText(text);
-    toast("Copied");
-  } catch {
-    toast("Couldn’t copy");
-  }
 }
 
 function toast(message) {
@@ -1016,11 +1071,6 @@ function formatDistance(miles) {
   return `${miles.toFixed(miles < 10 ? 1 : 0)} mi`;
 }
 
-function formatSpeed(mph) {
-  const speed = Number(mph) || 0;
-  return speed < 10 ? speed.toFixed(1) : String(Math.round(speed));
-}
-
 function formatHeading(fix) {
   const heading = Number(fix.heading);
   if (!Number.isFinite(heading)) return "ahead";
@@ -1048,22 +1098,31 @@ function ago(iso) {
   return days === 1 ? "1 day ago" : `${days}d ago`;
 }
 
-function defaultSchedule() {
+// Weekday Mon–Fri and Weekend Sat–Sun run 6:00am–7:30pm Eastern. Nights run from
+// 7:30pm Thu/Fri/Sat until 6:00am the next morning. Outside service hours this
+// returns the next schedule to run.
+function scheduleByTime(now = new Date()) {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
     weekday: "short",
     hour: "numeric",
+    minute: "numeric",
     hourCycle: "h23",
-  }).formatToParts(new Date());
-  const weekday = parts.find((part) => part.type === "weekday")?.value;
-  const hour = Number(parts.find((part) => part.type === "hour")?.value);
-  if (weekday === "Sat" || weekday === "Sun") return "atlas-weekend";
-  if (hour >= 18 || hour < 5) return "atlas-nights";
-  return "atlas-weekday";
+  }).formatToParts(now);
+  const value = (type) => parts.find((part) => part.type === type)?.value;
+  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(value("weekday"));
+  const minutes = Number(value("hour")) * 60 + Number(value("minute"));
+  const nightDay = (d) => d === 4 || d === 5 || d === 6;
+  const dayKey = (d) => (d === 0 || d === 6 ? "atlas-weekend" : "atlas-weekday");
+  if (minutes < DAY_START) return nightDay((day + 6) % 7) ? "atlas-nights" : dayKey(day);
+  if (minutes < DAY_END) return dayKey(day);
+  return nightDay(day) ? "atlas-nights" : dayKey((day + 1) % 7);
 }
 
 function stopTitle(stop) {
-  return stop.name || "Stop";
+  const number = /^stop\s*(\d+)$/i.exec((stop.name || "").trim())?.[1];
+  const renamed = number && (STOP_NAMES[stop.schedule_key]?.[number] || STOP_NAMES["*"][number]);
+  return renamed || stop.name || "Stop";
 }
 
 function stopKey(stop) {

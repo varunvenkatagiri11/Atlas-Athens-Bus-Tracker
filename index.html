@@ -11,7 +11,7 @@
       integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=18" />
+    <link rel="stylesheet" href="styles.css?v=23" />
   </head>
   <body>
     <div id="app">
@@ -24,31 +24,16 @@
           </span>
           <span class="toggle-side">
             <time id="clock">—</time>
-            <span class="bar-speed"><span id="bar-speed">—</span> mph</span>
           </span>
           <svg class="chevron" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M3 5.5 8 10.5 13 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <div id="sheet-body" class="sheet-body">
-        <div class="metrics">
-          <p class="speed"><span id="speed">—</span><span class="unit">mph</span></p>
-          <p id="heading" class="heading-line">Waiting for a fix</p>
-        </div>
-
         <section class="nearest" aria-label="Nearest stop">
           <p class="label">Nearest stop</p>
           <p id="nearest-name" class="nearest-name">—</p>
           <p id="nearest-detail" class="nearest-detail"></p>
-          <p class="coords-row">
-            <span id="coords">—</span>
-            <button type="button" id="copy">Copy</button>
-          </p>
+          <p id="heading" class="heading-line">Waiting for a fix</p>
         </section>
-
-        <div class="route-block">
-          <h2 id="route-caption">Route</h2>
-          <div id="schedules" class="segment" role="tablist" aria-label="Route"></div>
-          <ol id="stops" class="stops"></ol>
-        </div>
         </div>
       </aside>
 
@@ -58,9 +43,19 @@
           <button type="button" id="fit" class="pill">Route</button>
           <button type="button" id="follow" class="pill follow" aria-pressed="false">Follow</button>
         </div>
+        <nav id="timeline" class="timeline" aria-label="Stops">
+          <h2 id="route-caption">Route</h2>
+          <ol id="stops" class="stops"></ol>
+        </nav>
       </div>
 
       <p id="toast" class="toast" hidden></p>
+      <div id="tracking-off" class="tracking-off" role="status" hidden>
+        <span>Route tracking is off</span>
+        <button type="button" id="tracking-off-close" aria-label="Dismiss">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
     </div>
 
     <script
@@ -68,6 +63,6 @@
       integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
       crossorigin=""
     ></script>
-    <script src="app.js?v=22"></script>
+    <script src="app.js?v=27"></script>
   </body>
 </html>
