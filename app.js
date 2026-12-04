@@ -12,6 +12,7 @@ const SCHEDULES = [
 // ("Stop 1", "Stop3", ...). "*" applies to every schedule.
 const STOP_NAMES = {
   "*": { 1: "Atlas Athens" },
+  "atlas-nights": { 2: "The Arch" },
   "atlas-weekday": {
     2: "Main Library",
     3: "Instructional Plaza",
@@ -21,6 +22,12 @@ const STOP_NAMES = {
     7: "Joe Frank",
   },
 };
+
+// The map never pans outside this box or zooms out past the zoom that fits it.
+// It covers every route (campus, downtown, Lexington Rd, Barnett Shoals) with
+// some margin; once the routes load, the box is tightened around them.
+const REGION = L.latLngBounds([33.895, -83.42], [33.985, -83.27]);
+const REGION_PAD = 0.15;
 
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
@@ -38,7 +45,6 @@ const state = {
   follow: false,
   online: false,
   fitted: false,
-  sheetOpen: false,
   tracking: null,
   trackingDismissed: false,
 };
@@ -46,17 +52,15 @@ const state = {
 const els = {
   lamp: document.getElementById("lamp"),
   status: document.getElementById("status"),
-  heading: document.getElementById("heading"),
+  detail: document.getElementById("detail"),
+  liveLabel: document.getElementById("live-label"),
   clock: document.getElementById("clock"),
-  nearestName: document.getElementById("nearest-name"),
-  nearestDetail: document.getElementById("nearest-detail"),
   routeCaption: document.getElementById("route-caption"),
   stops: document.getElementById("stops"),
   toast: document.getElementById("toast"),
   fit: document.getElementById("fit"),
   follow: document.getElementById("follow"),
   sheet: document.getElementById("sheet"),
-  toggle: document.getElementById("sheet-toggle"),
   timeline: document.getElementById("timeline"),
   trackingOff: document.getElementById("tracking-off"),
   trackingOffClose: document.getElementById("tracking-off-close"),
@@ -98,23 +102,6 @@ els.trackingOffClose.addEventListener("click", () => {
   state.trackingDismissed = true;
   els.trackingOff.hidden = true;
 });
-try {
-  const savedPanel = localStorage.getItem("athens-panel");
-  state.sheetOpen = savedPanel ? savedPanel === "open" : window.innerWidth > 760;
-} catch {
-  state.sheetOpen = window.innerWidth > 760;
-}
-syncSheet();
-els.toggle.addEventListener("click", () => {
-  state.sheetOpen = !state.sheetOpen;
-  try {
-    localStorage.setItem("athens-panel", state.sheetOpen ? "open" : "closed");
-  } catch {
-    /* the panel still toggles for this visit */
-  }
-  syncSheet();
-  fitRoute(true);
-});
 
 const map = L.map("map", {
   zoomControl: false,
@@ -122,6 +109,9 @@ const map = L.map("map", {
   maxBoundsViscosity: 1,
   zoomSnap: 0.25,
 }).setView([33.951, -83.36], 14);
+let region = REGION;
+lockRegion();
+window.addEventListener("resize", lockRegion);
 
 L.tileLayer(
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -173,11 +163,13 @@ async function boot() {
     ]);
     state.stops = stops;
     state.paths = new Map(paths.map((path) => [path.schedule_key, path.encoded_polyline]));
+    region = allRoutesBounds() || REGION;
+    lockRegion();
     drawRoute();
     renderStops();
   } catch (error) {
     setOnline(false);
-    toast("Couldn’t load the Athens route.");
+    toast("Couldn’t load the route.");
     console.error(error);
   }
 
@@ -293,12 +285,8 @@ function paintEstimate() {
     const shownFix = presentEstimate(estimate);
     placeMarker(shownFix, kind);
     const nearest = nearestStop({ latitude: shownFix.lat, longitude: shownFix.lng });
-    if (state.online) els.status.textContent = rideStatus(fix, kind, nearest);
-    if (nearest) {
-      els.nearestName.textContent = `${stopTitle(nearest.stop)} · ${formatDistance(nearest.miles)}`;
-      els.nearestDetail.textContent = placeLine(nearest.stop);
-      markNearest(nearest.stop);
-    }
+    if (state.online) showStatus(fix, kind, nearest);
+    if (nearest) markNearest(nearest.stop);
     placeTimelineBus(kind === "moving" ? shownFix : null, nearest);
     if (state.follow) {
       const moved = !followedAt || distanceMiles(followedAt[0], followedAt[1], estimate.lat, estimate.lng) > 0.02;
@@ -369,10 +357,12 @@ function cruiseMph(reportedMph, impliedMph) {
 
 function rideStatus(fix, kind, nearest) {
   if (kind === "stale") return `Last seen ${ago(fix.recorded_at)}`;
-  if (kind !== "moving") return "Stopped";
-  if (nearest && nearest.miles <= 0.08) return `At ${stopTitle(nearest.stop)}`;
-  if (nearest && nearest.miles < 0.7) return `${formatDistance(nearest.miles)} from ${stopTitle(nearest.stop)}`;
-  return "On the route";
+  const stopped = kind !== "moving";
+  if (nearest && nearest.miles <= 0.08) return `${stopped ? "Stopped at" : "At"} ${stopTitle(nearest.stop)}`;
+  if (nearest && nearest.miles < 0.7) {
+    return `${stopped ? "Stopped " : ""}${formatDistance(nearest.miles)} from ${stopTitle(nearest.stop)}`;
+  }
+  return stopped ? "Stopped" : "On the route";
 }
 
 function presentEstimate(target) {
@@ -443,28 +433,38 @@ function reliableHeading(fix) {
 function renderFix() {
   const fix = currentFix();
   if (!fix) {
-    els.status.textContent = "No recent location for the Athens bus.";
+    els.status.textContent = "No recent location";
+    els.detail.hidden = true;
     return;
   }
 
   const kind = statusOf(fix);
   const label = kind === "moving" ? "Moving" : kind === "stale" ? "Signal is old" : "Stopped";
-  els.status.textContent = rideStatus(fix, kind, nearestStop(fix));
+  const nearest = nearestStop(fix);
+  showStatus(fix, kind, nearest);
   els.lamp.className = `lamp ${kind === "idle" ? "live" : kind}`;
-  els.heading.textContent = kind === "moving" ? `Heading ${formatHeading(fix).toLowerCase()}` : label;
+  els.liveLabel.textContent = kind === "stale" ? "Offline" : "Live";
   els.clock.textContent = formatClock(fix.recorded_at);
   els.clock.dateTime = fix.recorded_at;
-
-  const nearest = nearestStop(fix);
-  if (nearest) {
-    els.nearestName.textContent = `${stopTitle(nearest.stop)} · ${formatDistance(nearest.miles)}`;
-    els.nearestDetail.textContent = placeLine(nearest.stop);
-  } else {
-    els.nearestName.textContent = "On the route";
-    els.nearestDetail.textContent = "";
-  }
   markNearest(nearest?.stop);
-  document.title = `Athens · ${label}`;
+  document.title = `Atlas Athens · ${label}`;
+}
+
+// One headline (where the bus is) and one quiet line (the stop's address and
+// the direction of travel), each said once.
+function showStatus(fix, kind, nearest) {
+  els.status.textContent = rideStatus(fix, kind, nearest);
+  const parts = [];
+  if (kind !== "stale" && nearest && nearest.miles < 0.7) {
+    const place = placeLine(nearest.stop);
+    if (place && place !== stopTitle(nearest.stop)) parts.push(place);
+  }
+  if (kind === "moving" && Number.isFinite(Number(fix.heading))) {
+    parts.push(`Heading ${formatHeading(fix)}`);
+  }
+  const text = parts.join(" · ");
+  if (els.detail.textContent !== text) els.detail.textContent = text;
+  els.detail.hidden = !text;
 }
 
 function renderStops() {
@@ -529,7 +529,7 @@ function placeMarker(estimate, kind) {
       icon: busIcon(kind, heading),
       zIndexOffset: 800,
       keyboard: true,
-      title: "Athens bus",
+      title: "Atlas Athens bus",
     }).addTo(map);
   } else {
     bus.setLatLng(latlng);
@@ -776,32 +776,12 @@ function routeBounds() {
   return bounds;
 }
 
-function syncSheet() {
-  els.sheet.classList.toggle("collapsed", !state.sheetOpen);
-  els.toggle.setAttribute("aria-expanded", String(state.sheetOpen));
-  els.toggle.setAttribute("aria-label", state.sheetOpen ? "Hide the bus details" : "Show the bus details");
-}
-
 function fitRoute(animate = false) {
+  lockRegion();
   const bounds = routeBounds();
   if (!bounds.isValid()) return;
-  map.invalidateSize({ animate: false });
   const view = bounds.pad(0.08);
   const chrome = mapChrome();
-  map.setMinZoom(12);
-  map.setMaxBounds(bounds.pad(window.innerWidth <= 760 ? 0.9 : 0.28));
-  const zoom = Math.min(
-    15,
-    map.getBoundsZoom(
-      view,
-      false,
-      L.point(
-        (chrome.topLeft[0] + chrome.bottomRight[0]) / 2,
-        (chrome.topLeft[1] + chrome.bottomRight[1]) / 2
-      )
-    )
-  );
-  map.setMinZoom(Math.max(window.innerWidth <= 760 ? 11 : 12, zoom));
   map.fitBounds(view, {
     paddingTopLeft: chrome.topLeft,
     paddingBottomRight: chrome.bottomRight,
@@ -810,28 +790,46 @@ function fitRoute(animate = false) {
   });
 }
 
+// Stops zooming out once the whole region fits in the part of the map that the
+// panel, stop timeline and buttons don't cover, so every route can always be
+// seen in full on a phone or a computer. Panning is held to the region, with
+// enough slack that it can sit in that uncovered area. Re-run whenever the
+// region, the window size or the panel changes.
+function lockRegion() {
+  map.invalidateSize({ animate: false });
+  const chrome = mapChrome();
+  const covered = L.point(
+    chrome.topLeft[0] + chrome.bottomRight[0],
+    chrome.topLeft[1] + chrome.bottomRight[1]
+  );
+  const zoom = Math.floor(map.getBoundsZoom(region, false, covered) * 4) / 4;
+  map.setMinZoom(zoom);
+  const northWest = map.project(region.getNorthWest(), zoom).subtract(L.point(chrome.topLeft));
+  const southEast = map.project(region.getSouthEast(), zoom).add(L.point(chrome.bottomRight));
+  map.setMaxBounds(L.latLngBounds(map.unproject(northWest, zoom), map.unproject(southEast, zoom)));
+}
+
+// Every schedule's route plus its stops, padded, so switching routes never
+// needs a wider view.
+function allRoutesBounds() {
+  const bounds = L.latLngBounds([]);
+  state.paths.forEach((encoded) => decodePolyline(encoded).forEach((point) => bounds.extend(point)));
+  state.stops.forEach((stop) => {
+    const lat = Number(stop.latitude);
+    const lng = Number(stop.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) bounds.extend([lat, lng]);
+  });
+  return bounds.isValid() ? bounds.pad(REGION_PAD) : null;
+}
+
 function mapChrome() {
   const narrow = window.innerWidth <= 760;
-  const bar = (els.timeline.offsetHeight || 96) + 24;
-  if (!state.sheetOpen) {
-    return {
-      topLeft: [20, narrow ? 108 : 96],
-      bottomRight: [20, bar + (narrow ? 56 : 0)],
-      shift: L.point(0, narrow ? (bar + 56 - 108) / 2 : (bar - 96) / 2),
-    };
-  }
-  if (narrow) {
-    const sheet = Math.min(480, window.innerHeight * 0.46) + 28;
-    return {
-      topLeft: [16, sheet],
-      bottomRight: [16, bar + 56],
-      shift: L.point(0, -(sheet - bar - 56) / 2),
-    };
-  }
+  const top = Math.round(els.sheet.getBoundingClientRect().bottom || 140) + 16;
+  const bottom = (els.timeline.offsetHeight || 96) + 24 + (narrow ? 56 : 0);
   return {
-    topLeft: [400, 24],
-    bottomRight: [28, bar],
-    shift: L.point(-188, (bar - 24) / 2),
+    topLeft: [narrow ? 16 : 24, top],
+    bottomRight: [narrow ? 16 : 24, bottom],
+    shift: L.point(0, (bottom - top) / 2),
   };
 }
 
@@ -990,7 +988,9 @@ function setOnline(online) {
   if (!online) {
     setTracking(false);
     els.lamp.className = "lamp down";
+    els.liveLabel.textContent = "Offline";
     els.status.textContent = "Live feed didn’t respond. Retrying…";
+    els.detail.hidden = true;
     toast("Live feed didn’t respond. Retrying…");
   }
 }
