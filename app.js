@@ -29,6 +29,10 @@ const STOP_NAMES = {
 const REGION = L.latLngBounds([33.895, -83.42], [33.985, -83.27]);
 const REGION_PAD = 0.15;
 
+// Bus travel between stops is slower than the car times the road router gives.
+const BUS_TIME_FACTOR = 1.3;
+const FALLBACK_MPH = 15;
+
 const STALE_MS = 20 * 60 * 1000;
 const CHECK_MS = 5000;
 const ON_ROAD_METERS = 80;
@@ -85,6 +89,7 @@ let shown = null;
 let nearestShown = null;
 let timelineBusAt = "";
 let stopAlongs = { metric: null, list: [] };
+const legMinutes = new Map();
 const roadCache = new Map();
 
 els.fit.addEventListener("click", () => {
@@ -489,6 +494,71 @@ function renderStops() {
   timelineBusAt = "";
   const fix = currentFix();
   if (fix) markNearest(nearestStop(fix)?.stop);
+  showLegTimes();
+}
+
+// Writes "4 min" on the line between each pair of stops, once known.
+function showLegTimes() {
+  const key = state.scheduleKey;
+  const minutes = legMinutes.get(key);
+  if (!minutes) {
+    loadLegTimes(key);
+    return;
+  }
+  [...els.stops.children].forEach((item, index) => {
+    item.querySelector(".leg-time")?.remove();
+    if (!Number.isFinite(minutes[index])) return;
+    item.insertAdjacentHTML(
+      "beforeend",
+      `<span class="leg-time" aria-label="About ${minutes[index]} minutes to the next stop">${minutes[index]} min</span>`
+    );
+  });
+}
+
+// Minutes between consecutive passenger stops for one schedule. Asks the road
+// router for one trip through every stop and waypoint in order, then adds up
+// the legs between passenger stops. Falls back to straight-line distance at a
+// slow bus speed if the router doesn't answer.
+async function loadLegTimes(key) {
+  if (legMinutes.has(key)) return;
+  legMinutes.set(key, null);
+  const points = state.stops
+    .filter((stop) => stop.schedule_key === key)
+    .filter((stop) => Number.isFinite(Number(stop.latitude)) && Number.isFinite(Number(stop.longitude)))
+    .sort((a, b) => a.sequence - b.sequence);
+  const passengers = points.filter((stop) => !stop.is_waypoint);
+  if (passengers.length < 2) {
+    legMinutes.delete(key);
+    return;
+  }
+  let seconds = null;
+  try {
+    const coords = points.map((stop) => `${Number(stop.longitude).toFixed(5)},${Number(stop.latitude).toFixed(5)}`).join(";");
+    const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=false`);
+    const legs = response.ok ? (await response.json()).routes?.[0]?.legs : null;
+    if (legs && legs.length === points.length - 1) {
+      seconds = [];
+      let running = 0;
+      points.forEach((stop, index) => {
+        if (index > 0) running += legs[index - 1].duration;
+        if (index > 0 && !stop.is_waypoint) {
+          seconds.push(running);
+          running = 0;
+        }
+      });
+    }
+  } catch {
+    /* fall back below */
+  }
+  const minutes = passengers.slice(1).map((stop, index) => {
+    const prior = passengers[index];
+    const travel = seconds
+      ? seconds[index] * BUS_TIME_FACTOR
+      : (distanceMiles(Number(prior.latitude), Number(prior.longitude), Number(stop.latitude), Number(stop.longitude)) * 1.3 / FALLBACK_MPH) * 3600;
+    return Math.max(1, Math.round(travel / 60));
+  });
+  legMinutes.set(key, minutes);
+  if (state.scheduleKey === key) showLegTimes();
 }
 
 function drawRoute() {
@@ -921,10 +991,12 @@ function placeTimelineBus(estimate, nearest) {
   if (at === timelineBusAt) return;
   timelineBusAt = at;
   els.stops.querySelector(".timeline-bus")?.remove();
+  els.stops.querySelector("li.has-bus")?.classList.remove("has-bus");
   if (!at) return;
   const [index, way] = at.split(":");
   const item = els.stops.children[Number(index)];
   if (!item) return;
+  item.classList.add("has-bus");
   item.insertAdjacentHTML(
     "beforeend",
     `<span class="timeline-bus${way === "back" ? " back" : ""}" aria-label="Bus heading to ${esc(

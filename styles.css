@@ -353,6 +353,27 @@ button { font: inherit; color: inherit; }
   animation: timeline-bus-in 220ms ease-out;
 }
 
+/* minutes to the next stop, sitting on the line halfway between two dots */
+.leg-time {
+  position: absolute;
+  top: 10px;
+  left: 100%;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: white;
+  color: var(--secondary);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 15px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 0 0 1px rgba(0, 122, 255, 0.28);
+  pointer-events: none;
+}
+
+.stops li.has-bus .leg-time { visibility: hidden; }
+
 .timeline-bus.back svg { transform: scaleX(-1); }
 
 @keyframes timeline-bus-in {
